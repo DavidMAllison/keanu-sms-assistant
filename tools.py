@@ -254,6 +254,27 @@ _DEFS = {
             "required": ["content"],
         },
     },
+    "add_to_menu_queue": {
+        "name": "add_to_menu_queue",
+        "description": (
+            "Add a recipe already in the collection to the menu queue, so the next weekly menu "
+            "build picks it first, optionally on a set day. Use when someone says 'add it to the "
+            "queue' or 'queue X for Wednesday'. For a new URL, add it to the collection first "
+            "(process_recipe_url), then queue it. If the result starts with 'not_found', ask which "
+            "of the listed recipes they meant and call again with that exact title; never pick one yourself."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "Exact recipe name from the collection"},
+                "day": {
+                    "type": "string",
+                    "description": "Day to plan it on (Sun-Sat), only if the user named one. Omit for any day.",
+                },
+            },
+            "required": ["title"],
+        },
+    },
     "update_meal_plan": {
         "name": "update_meal_plan",
         "description": (
@@ -663,7 +684,7 @@ def build_tool_list(is_kid: bool, is_admin: bool, is_idea_submitter: bool) -> li
     if is_idea_submitter:
         names += ["check_recipe_similarity", "save_recipe_idea", "swap_meal", "switch_days",
                   "process_recipe_url", "process_recipe_image", "set_recipe_image",
-                  "send_partner_recipe_batch", "add_lunch_recipe_url"]
+                  "send_partner_recipe_batch", "add_lunch_recipe_url", "add_to_menu_queue"]
     if is_admin:
         names += ["update_meal_plan", "update_inventory", "start_menu_workflow", "add_music_seed", "build_music_playlist"]
     return [_DEFS[n] for n in names]
@@ -1617,6 +1638,29 @@ def _tool_set_lunch_pick(recipe_name: str) -> str:
     return result.get("message", f"Lunch pick saved: {recipe_name}")
 
 
+def _tool_add_to_menu_queue(title: str, day: str = "") -> str:
+    result = _call_menubuilder_tool("add_to_menu_queue", title=title, day=day or "")
+    err = result.get("error")
+    if err == "not_found":
+        cands = result.get("candidates") or []
+        if cands:
+            return "not_found: No exact match. Did they mean: " + "; ".join(cands) + "?"
+        return f"not_found: '{title}' isn't in the collection. Add it first (e.g. from a URL), then queue it."
+    if err == "not_active":
+        return (f"Can't queue '{result.get('title', title)}': it's marked "
+                f"{result.get('recipe_status', 'inactive')}, not an active recipe.")
+    if err == "invalid_day":
+        return f"'{result.get('day', day)}' isn't a day. Use Sun-Sat, or leave the day off."
+    if err:
+        log.error(f"add_to_menu_queue bridge error: {err}")
+        return "something went wrong on my end"
+    when = f" for {result['day']}" if result.get("day") else ""
+    name = result.get("title", title)
+    if result.get("status") == "already_queued":
+        return f"'{name}' was already in the queue{when}."
+    return f"Queued '{name}'{when}. It'll go on the next weekly menu."
+
+
 def _tool_add_lunch_recipe_url(url: str, force_add: bool = False) -> str:
     result = _call_menubuilder_tool("add_lunch_recipe_url", url=url, force_add=bool(force_add))
     if "error" in result:
@@ -1685,6 +1729,8 @@ def execute_tool(name: str, inputs: dict, handle: str, config: dict) -> str:
                                    handle=handle)
         if name == "switch_days":
             return _tool_switch_days(inputs["day_a"], inputs["day_b"])
+        if name == "add_to_menu_queue":
+            return _tool_add_to_menu_queue(inputs["title"], inputs.get("day", ""))
         if name == "get_prep_guide":
             return _tool_get_prep_guide(inputs.get("mode", "auto"))
         if name == "check_inventory":

@@ -1199,5 +1199,73 @@ class TestCarryOverUnmadeMeals(_Base):
         self.assertTrue(reply.startswith("Couldn't"))
 
 
+class TestNov29Fixes(_Base):
+    """2026-11-29: "not made" logged skipped meals as cooked; Wed swapped to Thu's recipe."""
+
+    def _plan_session(self, **extra) -> dict:
+        s = {"week_start": "2026-11-30",
+             "selected_meals": {"Mon": "Test Pasta", "Thu": "Test Bean Salad"},
+             "quick_days": [], "cuisine_direction": ""}
+        s.update(extra)
+        self._write_session(s)
+        return s
+
+    def test_normalize_not_made(self):
+        self.assertEqual(mw._normalize_meal_feedback("not made"), "didn't make it (not made)")
+
+    def test_normalize_skipped_variants(self):
+        for fb in ("skipped", "never got to it", "didn’t get to it", "wasn't made"):
+            self.assertTrue(mw._normalize_meal_feedback(fb).startswith("didn't make it"), fb)
+
+    def test_normalize_leaves_recognized_and_cooked_feedback(self):
+        self.assertEqual(mw._normalize_meal_feedback("didn’t make it"), "didn't make it")
+        self.assertEqual(mw._normalize_meal_feedback("loved it"), "loved it")
+        self.assertEqual(mw._normalize_meal_feedback("made it, kids loved it"), "made it, kids loved it")
+
+    def test_not_made_reaches_menubuilder_as_skip(self):
+        session = self._plan_session(last_week_meals=[{"day": "Mon", "name": "Test Chili"}],
+                                     feedback_queue=["Test Chili", "Test Tacos"])
+        with patch("agents.menu_workflow.call_menubuilder_tool", return_value={}) as call:
+            mw._execute_menu_tool("log_meal_feedback",
+                                  {"meal_name": "Test Chili", "feedback": "not made"},
+                                  session, FAKE_CONFIG)
+        self.assertEqual(call.call_args[1]["feedback"], "Test Chili: didn't make it (not made)")
+
+    def test_swap_blocks_recipe_already_on_other_night(self):
+        session = self._plan_session()
+        with patch("agents.menu_workflow.call_menubuilder_tool") as call:
+            reply = mw._execute_menu_tool("swap_meal", {"day": "Wed", "reason": "queue meal",
+                                                        "replacement": "test bean salad"},
+                                          session, FAKE_CONFIG)
+        call.assert_not_called()
+        self.assertIn("already on Thu", reply)
+
+    def test_swap_allows_duplicate_when_asked(self):
+        session = self._plan_session()
+        with patch("agents.menu_workflow.call_menubuilder_tool", return_value=SWAP_SUCCESS) as call:
+            mw._execute_menu_tool("swap_meal", {"day": "Wed", "reason": "twice",
+                                                "replacement": "Test Bean Salad", "allow_duplicate": True},
+                                  session, FAKE_CONFIG)
+        self.assertEqual(call.call_args[0][0], "swap_meal")
+
+    def test_swap_same_day_is_not_duplicate(self):
+        session = self._plan_session()
+        with patch("agents.menu_workflow.call_menubuilder_tool", return_value=SWAP_SUCCESS) as call:
+            mw._execute_menu_tool("swap_meal", {"day": "Thu", "reason": "x", "replacement": "Test Bean Salad"},
+                                  session, FAKE_CONFIG)
+        call.assert_called_once()
+
+    def test_confirmation_replay_blocks_duplicate(self):
+        session = self._plan_session(
+            state="awaiting_recipe_confirmation",
+            pending_confirmation={"tool": "swap_meal", "args": {"day": "Wed", "reason": "r"}, "options": []},
+            pending_suggested="Test Bean Salad", pre_confirmation_state=None)
+        with patch("agents.menu_workflow.call_menubuilder_tool") as call:
+            reply = mw._handle_recipe_confirmation("yes", session, FAKE_CONFIG)
+        call.assert_not_called()
+        self.assertIn("already on Thu", reply)
+        self.assertNotIn("pending_confirmation", self._session())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

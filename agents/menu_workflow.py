@@ -374,13 +374,19 @@ def _handle_recipe_confirmation(text: str, session: dict, config: dict) -> Optio
         args = dict(pending.get("args", {}))
         args["replacement"] = chosen
         args["confirmed"] = True
-        result = call_menubuilder_tool(tool_name, **args)
+        dup = None
+        if tool_name == "swap_meal":
+            dup = _other_day_with(session.get("selected_meals", {}), chosen, args.get("day", ""))
+        result = {} if dup else call_menubuilder_tool(tool_name, **args)
         _clear_pending()
 
         if prev_state:
             session["state"] = prev_state
         else:
             session.pop("state", None)
+        if dup:
+            _save_session(session)
+            return f"{dup[1]} is already on {dup[0]}. Move it, or pick something else for {args.get('day', '')}?"
         if result.get("error"):
             _save_session(session)
             return f"Couldn't make that swap: {result['error']}"
@@ -695,7 +701,11 @@ def _build_menu_tools() -> list:
                     },
                     "feedback": {
                         "type": "string",
-                        "description": "David's feedback, e.g. 'loved it', 'kids didn't eat it', 'make again soon'",
+                        "description": (
+                            "David's feedback, e.g. 'loved it', 'kids weren't into it', 'make again soon'. "
+                            "If the meal wasn't cooked at all, send exactly \"didn't make it\" "
+                            "(plus any detail after it) — other wording logs it as cooked."
+                        ),
                     },
                 },
                 "required": ["meal_name", "feedback"],
@@ -800,6 +810,14 @@ def _build_menu_tools() -> list:
                             "Leave empty to let the system auto-pick based on the reason."
                         ),
                     },
+                    "allow_duplicate": {
+                        "type": "boolean",
+                        "description": (
+                            "True only after David said he wants a recipe that's already on another "
+                            "night on this night too. Before swapping in a recipe, check the plan: if "
+                            "it's already on another night, ask whether to move it instead."
+                        ),
+                    },
                 },
                 "required": ["day", "reason"],
             },
@@ -873,11 +891,66 @@ def _build_menu_tools() -> list:
 _EATING_OUT_NAMES = ("going out to eat", "going out", "eating out", "eat out", "out to eat",
                      "restaurant", "takeout", "take out", "no dinner")
 
+# Phrases MenuBuilder's "done" step reads as "not cooked" (menu_server.py
+# log_meal_feedback). Anything else is logged as cooked.
+_MB_SKIP_PHRASES = ("not_cooked", "not cooked", "did not make", "did not cook", "did not eat",
+                    "didn't make", "didn't cook", "didn't eat", "didnt make", "didnt cook", "didnt eat")
+# Other ways a skipped meal gets phrased. 2026-11-29: the agent sent "not made"
+# for four skipped meals and MenuBuilder logged all four as cooked.
+_SKIP_RE = re.compile(
+    r"\b(not made|never made|wasn't made|wasnt made|not making|skipped|skip(ped)? it|"
+    r"didn't get to|didnt get to|did not get to|never got to|didn't have|didnt have|"
+    r"didn't do|didnt do|not cooking)\b"
+)
 
-def _menu_swap(day: str, reason: str, replacement, session: dict, confirmed: bool = False) -> str:
+
+def _normalize_meal_feedback(feedback: str) -> str:
+    """Straighten apostrophes and make sure a skipped meal carries a phrase
+    MenuBuilder recognizes, keeping David's own words after it."""
+    fb = feedback.replace("’", "'").strip()
+    lower = fb.lower()
+    if any(p in lower for p in _MB_SKIP_PHRASES):
+        return fb
+    if _SKIP_RE.search(lower):
+        return f"didn't make it ({fb})"
+    return fb
+
+
+def _other_day_with(selected: dict, replacement, day: str) -> Optional[tuple]:
+    """(day, recipe) if a replacement recipe already sits on another night, else None.
+    2026-11-29: Wed was swapped to the Hearty Bean Salad already on Thu."""
+    names = replacement if isinstance(replacement, list) else [replacement]
+    wanted = {n.strip().lower() for n in names if isinstance(n, str) and n.strip()}
+    if not wanted:
+        return None
+    target = day.strip()[:3].lower()
+    for other_day, recipes in (selected or {}).items():
+        if other_day.strip()[:3].lower() == target:
+            continue
+        on_day = recipes if isinstance(recipes, list) else [recipes]
+        for r in on_day:
+            if isinstance(r, str) and r.strip().lower() in wanted:
+                return other_day, r
+    return None
+
+
+def _duplicate_msg(dup: tuple, day: str) -> str:
+    other_day, recipe = dup
+    return (f"Not swapped: {recipe} is already on {other_day}, so this would put it on two nights. "
+            f"Ask David whether to move it (then swap {other_day} to something else) or pick a "
+            f"different recipe for {day}. Only if he wants it twice, call swap_meal again with "
+            f"allow_duplicate=true.")
+
+
+def _menu_swap(day: str, reason: str, replacement, session: dict, confirmed: bool = False,
+               allow_duplicate: bool = False) -> str:
     if isinstance(replacement, str) and replacement.strip().lower() in _EATING_OUT_NAMES:
         replacement = ""
         reason = "eating out"
+    if not allow_duplicate:
+        dup = _other_day_with(session.get("selected_meals", {}), replacement, day)
+        if dup:
+            return _duplicate_msg(dup, day)
     cuisine_direction = session.get("cuisine_direction", "")
     kwargs = {"day": day, "reason": reason, "replacement": replacement,
               "cuisine_direction": cuisine_direction}
@@ -910,8 +983,8 @@ def _menu_swap(day: str, reason: str, replacement, session: dict, confirmed: boo
 def _execute_menu_tool(tool_name: str, tool_input: dict, session: dict, config: dict) -> str:
     if tool_name == "log_meal_feedback":
         meal_name = tool_input.get("meal_name", "")
-        # MenuBuilder spots "didn't make it" with a straight apostrophe only
-        feedback = tool_input.get("feedback", "").replace("’", "'")
+        # MenuBuilder only reads a meal as skipped from a few exact phrases
+        feedback = _normalize_meal_feedback(tool_input.get("feedback", ""))
         meals = session.get("last_week_meals", [])
         queue = session.get("feedback_queue", [])
 
@@ -1017,7 +1090,8 @@ def _execute_menu_tool(tool_name: str, tool_input: dict, session: dict, config: 
 
     if tool_name == "swap_meal":
         return _menu_swap(tool_input.get("day", ""), tool_input.get("reason", ""),
-                          tool_input.get("replacement", ""), session)
+                          tool_input.get("replacement", ""), session,
+                          allow_duplicate=bool(tool_input.get("allow_duplicate")))
 
     if tool_name == "add_recipe_url":
         url = tool_input.get("url", "")
